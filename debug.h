@@ -50,7 +50,7 @@ void DEBUG_LOOP() {
 
   // Leds BRAKE
   for (int i = 5; i < 8; i++) {
-    debug.setLED(i, digitalRead(BRAKE_PIN));
+    debug.setLED(i, !digitalRead(BRAKE_PIN));
   }
 
   // Screen Desired speed left Current speed right

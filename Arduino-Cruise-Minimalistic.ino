@@ -14,11 +14,20 @@
   #define DEBUG_LOOP()
 #endif
 
+// Cruise control definitions
+#define MINIMALVOLTAGE 0.5
+#define SPEED_HISTORY_SIZE 10
+#define VOLTAGEINTERVENE 0.008
+#define MINSPEED 30
+
 // Variables
 bool CruiseEnabled;
+
 int DesiredSpeed;
 float CurrentSpeed;
 float CurrentVoltage;
+
+float oldSpeed[SPEED_HISTORY_SIZE] = {0};
 
 void setup() {
 
@@ -43,16 +52,97 @@ void setup() {
 
 void loop() {
 
-  SetThrottle(CurrentVoltage);
+  pushSpeed(GetSpeed());
+  
+  if (CruiseEnabled)
+    CruiseControl();
+  else
+    Reset();
 
   DEBUG_LOOP();
 
   delay(32);
 }
 
+void CruiseControl() {
+
+  if (CheckPedalsPressed()) {
+    CruiseEnabled = false;
+    Reset();
+    return;
+  }
+
+  CalculateNewVoltage();
+  SetThrottle(CurrentVoltage);
+}
+
+void Reset() {
+  CurrentVoltage = MINIMALVOLTAGE;
+  SetThrottle(MINIMALVOLTAGE);
+}
+
+/////////////////////// Values from car
+bool CheckPedalsPressed() {
+  return GetClutch() || GetBrake();
+}
+
+bool GetClutch() {
+  return digitalRead(CLUTCH_PIN);
+}
+
+bool GetBrake() {
+  return !digitalRead(BRAKE_PIN);
+}
+
+float GetSpeed() {
+    // wait for max      ->                  0.125 sec -> otherwise it will return 0
+    float duration = pulseIn(SPEED_PIN, LOW, 125000) / 10000.0;
+
+    if (duration == 0) return 0;
+
+    return (1 / duration) * 38;
+}
+/////////////////////// End values from car
+
+void pushSpeed(float newSpeed) {
+  for (int i = 0; i < SPEED_HISTORY_SIZE - 1; i++) {
+    oldSpeed[i] = oldSpeed[i + 1];
+  }
+  oldSpeed[SPEED_HISTORY_SIZE - 1] = newSpeed;
+  CurrentSpeed = newSpeed;
+}
+
 void SetThrottle(float volts) {
   volts = constrain(volts, 0.0, 5.0);
   analogWrite(THROTTLE_OUT, (int)(volts / 5.0 * 4095 + 0.5)); 
+}
+
+void SetDesiredSpeed(int value) {
+    DesiredSpeed = max(CurrentSpeed, MINSPEED);
+}
+
+void CalculateNewVoltage() {
+  float desiredDifference = DesiredSpeed - CurrentSpeed;
+  float deltaSpeed = oldSpeed[0] - CurrentSpeed;
+
+  bool tooSlow = desiredDifference < 0;
+  bool tooFast = desiredDifference > 0;
+
+  if (tooSlow) {
+    if (deltaSpeed <= -desiredDifference * 0.2) {
+      CurrentVoltage += desiredDifference * VOLTAGEINTERVENE;
+    } else {
+      CurrentVoltage -= desiredDifference * VOLTAGEINTERVENE;
+    }
+  } else if (tooFast) {
+    if (deltaSpeed >= -desiredDifference * 0.2) {
+      CurrentVoltage += desiredDifference * VOLTAGEINTERVENE;
+    } else {
+      CurrentVoltage -= desiredDifference * VOLTAGEINTERVENE;
+    }
+  }
+
+  CurrentVoltage = max(min(3.29, CurrentVoltage), MINIMALVOLTAGE);
 }
 
 
