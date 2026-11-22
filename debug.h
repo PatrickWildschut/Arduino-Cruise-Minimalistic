@@ -3,13 +3,17 @@
 extern int DesiredSpeed;
 extern float CurrentSpeed;
 extern float CurrentVoltage;
+float GetSpeed();
+float GetRPM();
 
-#define STB_PIN 3
-#define CLK_PIN 4
+#define STB_PIN 19
+#define CLK_PIN 18
 #define DIO_PIN 5
-TM1638plus debug(STB_PIN, CLK_PIN, DIO_PIN, false);  // false = Uno/Nano speed
+TM1638plus debug(STB_PIN, CLK_PIN, DIO_PIN, false);  // false = slow (safe) bit-bang speed
 
 float ShowVoltageTimeout = 0;
+float ShowRPMTimeout = 0;
+float ShowSpeedTimeout = 0;
 
 void DEBUG_START() {
     debug.displayBegin();
@@ -28,7 +32,7 @@ void DEBUG_LOOP() {
   // S1
   if (((buttons >> 0) & 1) == 1) {
     CurrentVoltage -= 0.005;
-    CurrentVoltage = max(CurrentVoltage, 0);
+    CurrentVoltage = max(CurrentVoltage, 0.0f);
 
     ShowVoltageTimeout = 2000;
   }
@@ -36,9 +40,22 @@ void DEBUG_LOOP() {
   // S8
   if (((buttons >> 7) & 1) == 1) {
     CurrentVoltage += 0.005;
-    CurrentVoltage = min(CurrentVoltage, 5);
+    CurrentVoltage = min(CurrentVoltage, 5.0f);
 
     ShowVoltageTimeout = 2000;
+  }
+
+  // S4: show RPM, S5: show speed (testing the OBD2 connection)
+  if (((buttons >> 3) & 1) == 1) {
+    ShowRPMTimeout = 2000;
+    ShowSpeedTimeout = 0;
+    ShowVoltageTimeout = 0;
+  }
+
+  if (((buttons >> 4) & 1) == 1) {
+    ShowSpeedTimeout = 2000;
+    ShowRPMTimeout = 0;
+    ShowVoltageTimeout = 0;
   }
 
   // Update screen and leds
@@ -57,12 +74,18 @@ void DEBUG_LOOP() {
 
   char buf[9];
 
-  if (ShowVoltageTimeout > 0) {
+  if (ShowRPMTimeout > 0) {
+    ShowRPMTimeout -= 32;
+    sprintf(buf, "rpm %4d", (int)GetRPM());
+  } else if (ShowSpeedTimeout > 0) {
+    ShowSpeedTimeout -= 32;
+    sprintf(buf, "spd %4d", (int)GetSpeed());
+  } else if (ShowVoltageTimeout > 0) {
     ShowVoltageTimeout -= 32;
     char num[8];
 
     dtostrf(CurrentVoltage, 5, 2, num);
-    debug.displayText(num);
+    snprintf(buf, sizeof(buf), "%s", num);
   } else {
     sprintf(buf, "%-3d  %3d", DesiredSpeed, (int)CurrentSpeed);
   }
