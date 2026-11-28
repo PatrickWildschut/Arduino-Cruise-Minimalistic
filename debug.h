@@ -1,95 +1,147 @@
 #include <TM1638plus.h>
 
-extern int DesiredSpeed;
-extern float CurrentSpeed;
+// Values owned by the main sketch
+extern float DesiredSpeed;
+extern float CurrentSpeed;   // speed used by the cruise control (float, from rpm when in gear)
+extern float ObdSpeed;       // raw integer speed as reported by OBD
 extern float CurrentVoltage;
-float GetSpeed();
-float GetRPM();
+extern float CurrentRPM;
+extern int CurrentGear;      // 0 = unknown / neutral / clutch pressed
+extern bool CruiseEnabled;
+extern bool ManualThrottle;
+
+bool GetClutch();  // defined in the sketch
+bool GetBrake();
 
 #define STB_PIN 19
 #define CLK_PIN 18
 #define DIO_PIN 5
 TM1638plus debug(STB_PIN, CLK_PIN, DIO_PIN, false);  // false = slow (safe) bit-bang speed
 
-float ShowVoltageTimeout = 0;
-float ShowRPMTimeout = 0;
-float ShowSpeedTimeout = 0;
+// Buttons (S1..S8 = bit 0..7):
+//   S1  page: speed      (float speed used by the cruise control)
+//   S2  page: rpm
+//   S3  page: gear + measured ratio (rpm per km/h)
+//   S4  page: raw OBD speed (integer)
+//   S5  page: desired speed + cruise state
+//   S6  page: throttle voltage (expected DAC pin volts left, ADC volts right), and hand the throttle back to the car logic (manual off)
+//   S7  throttle voltage down (hold), enables manual throttle
+//   S8  throttle voltage up (hold), enables manual throttle
+// The selected page stays until another page is chosen.
+//
+// Leds:
+//   all 8 on while cruise is enabled, otherwise:
+//   0-2  clutch pressed        3  in gear (gear detected)
+//   4    manual throttle       5-7 brake pressed
+
+#define VOLTAGE_STEP 0.005f
+#define DEBUG_MIN_VOLTAGE ((float)MINIMALVOLTAGE)  // same lowest voltage as the sketch
+
+enum DebugPage { PAGE_SPEED, PAGE_RPM, PAGE_GEAR, PAGE_OBD, PAGE_DESIRED, PAGE_VOLTAGE };
+DebugPage debugPage = PAGE_SPEED;
+
+float ReadThrottleInVolts();  // defined in the sketch
+
+// Voltage the DAC pin should output for the current command (SetThrottle maps 0..5 V to 0..255, 255 = 3.3 V)
+float ExpectedDACPinVolts() {
+  int dac = (int)(constrain(CurrentVoltage, 0.0f, 5.0f) / 5.0f * 255 + 0.5);
+  return dac / 255.0f * 3.3f;
+}
 
 void DEBUG_START() {
-    debug.displayBegin();
-    debug.brightness(5);
+  debug.displayBegin();
+  debug.brightness(5);
 
-    debug.displayText("CRUISE  ");
-    delay(1000);
-    debug.displayText("DEBUG   ");
-    delay(1000);
+  debug.displayText("CRUISE  ");
+  delay(1000);
+  debug.displayText("DEBUG   ");
+  delay(1000);
 }
 
 void DEBUG_LOOP() {
-  // Button press
   uint8_t buttons = debug.readButtons();
 
-  // S1
-  if (((buttons >> 0) & 1) == 1) {
-    CurrentVoltage -= 0.005;
-    CurrentVoltage = max(CurrentVoltage, 0.0f);
+  // Page selection
+  if (buttons & (1 << 0)) debugPage = PAGE_SPEED;
+  if (buttons & (1 << 1)) debugPage = PAGE_RPM;
+  if (buttons & (1 << 2)) debugPage = PAGE_GEAR;
+  if (buttons & (1 << 3)) debugPage = PAGE_OBD;
+  if (buttons & (1 << 4)) debugPage = PAGE_DESIRED;
 
-    ShowVoltageTimeout = 2000;
+  // S6: back to automatic throttle
+  if (buttons & (1 << 5)) {
+    ManualThrottle = false;
+    debugPage = PAGE_VOLTAGE;
   }
 
-  // S8
-  if (((buttons >> 7) & 1) == 1) {
-    CurrentVoltage += 0.005;
-    CurrentVoltage = min(CurrentVoltage, 5.0f);
-
-    ShowVoltageTimeout = 2000;
+  // S7 / S8: manual throttle voltage
+  if (buttons & (1 << 6)) {
+    CurrentVoltage = max(CurrentVoltage - VOLTAGE_STEP, DEBUG_MIN_VOLTAGE);
+    ManualThrottle = true;
+    debugPage = PAGE_VOLTAGE;
+  }
+  if (buttons & (1 << 7)) {
+    CurrentVoltage = min(CurrentVoltage + VOLTAGE_STEP, 5.0f);
+    ManualThrottle = true;
+    debugPage = PAGE_VOLTAGE;
   }
 
-  // S4: show RPM, S5: show speed (testing the OBD2 connection)
-  if (((buttons >> 3) & 1) == 1) {
-    ShowRPMTimeout = 2000;
-    ShowSpeedTimeout = 0;
-    ShowVoltageTimeout = 0;
-  }
+  // When cruise gets enabled, switch to the voltage page (like S6)
+  static bool wasCruiseEnabled = false;
+  if (CruiseEnabled && !wasCruiseEnabled) debugPage = PAGE_VOLTAGE;
+  wasCruiseEnabled = CruiseEnabled;
 
-  if (((buttons >> 4) & 1) == 1) {
-    ShowSpeedTimeout = 2000;
-    ShowRPMTimeout = 0;
-    ShowVoltageTimeout = 0;
-  }
+  // Leds: all 8 on while cruise is enabled
+  bool clutch = GetClutch();
+  bool brake = GetBrake();
+  for (int i = 0; i < 3; i++) debug.setLED(i, CruiseEnabled || clutch);
+  debug.setLED(3, CruiseEnabled || CurrentGear > 0);
+  debug.setLED(4, CruiseEnabled || ManualThrottle);
+  for (int i = 5; i < 8; i++) debug.setLED(i, CruiseEnabled || brake);
 
-  // Update screen and leds
+  // Display (a '.' shares the position of the digit before it)
+  char buf[24];
+  char num[16];
 
-  // Leds CLUTCH
-  for (int i = 0; i < 3; i++) {
-    debug.setLED(i, digitalRead(CLUTCH_PIN));
-  }
+  switch (debugPage) {
+    case PAGE_SPEED:
+      dtostrf(CurrentSpeed, 6, 2, num);
+      snprintf(buf, sizeof(buf), "SP%s", num);
+      break;
 
-  // Leds BRAKE
-  for (int i = 5; i < 8; i++) {
-    debug.setLED(i, !digitalRead(BRAKE_PIN));
-  }
+    case PAGE_RPM:
+      dtostrf(CurrentRPM, 6, 1, num);
+      snprintf(buf, sizeof(buf), "rp%s", num);
+      break;
 
-  // Screen Desired speed left Current speed right
+    case PAGE_GEAR: {
+      // measured ratio = rpm / obd speed, compare it with the ratios in the sketch
+      float ratio = (ObdSpeed > 0) ? CurrentRPM / ObdSpeed : 0;
+      dtostrf(ratio, 5, 1, num);
+      if (CurrentGear > 0) snprintf(buf, sizeof(buf), "g%d %s", CurrentGear, num);
+      else                 snprintf(buf, sizeof(buf), "g- %s", num);
+      break;
+    }
 
-  char buf[9];
+    case PAGE_OBD:
+      snprintf(buf, sizeof(buf), "obd %4d", (int)ObdSpeed);
+      break;
 
-  if (ShowRPMTimeout > 0) {
-    ShowRPMTimeout -= 32;
-    sprintf(buf, "rpm %4d", (int)GetRPM());
-  } else if (ShowSpeedTimeout > 0) {
-    ShowSpeedTimeout -= 32;
-    sprintf(buf, "spd %4d", (int)GetSpeed());
-  } else if (ShowVoltageTimeout > 0) {
-    ShowVoltageTimeout -= 32;
-    char num[8];
+    case PAGE_DESIRED:
+      snprintf(buf, sizeof(buf), "d%-3dC%c %c", (int)(DesiredSpeed + 0.5f),
+               CruiseEnabled ? '1' : '0', GetClutch() || GetBrake() ? 'P' : '-');
+      break;
 
-    dtostrf(CurrentVoltage, 5, 2, num);
-    snprintf(buf, sizeof(buf), "%s", num);
-  } else {
-    sprintf(buf, "%-3d  %3d", DesiredSpeed, (int)CurrentSpeed);
+    case PAGE_VOLTAGE: {
+      // Left: voltage the DAC pin should output, right: what the ADC reads (DAC -> ADC loopback).
+      // Both are real pin voltages (0..3.3 V) and should match a multimeter.
+      char adc[16];
+      dtostrf(ExpectedDACPinVolts(), 4, 2, num);
+      dtostrf(ReadThrottleInVolts(), 4, 2, adc);
+      snprintf(buf, sizeof(buf), "%s %s", num, adc);
+      break;
+    }
   }
 
   debug.displayText(buf);
-  
 }
