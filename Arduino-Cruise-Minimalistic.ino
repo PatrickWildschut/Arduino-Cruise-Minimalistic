@@ -1,4 +1,4 @@
-#define DEBUG            // comment this line out to disable debugging
+ //#define DEBUG            // comment this line out to disable debugging
 
 // ESP32 pins, grouped by side of a 30-pin DevKit (GPIO 6-11 are used by the flash)
 // Left side:  33, 25, 26, 27 are next to each other
@@ -16,9 +16,11 @@
 #define OBD_TIMEOUT_MS 40
 
 // Lowest throttle output voltage (also the lower limit in the debug display), defined before debug.h
-#define MINIMALVOLTAGE 0.8f
+#define MINIMALVOLTAGE 0.5f
+#define DAC_MAX_VOLTS 3.3f  // ESP32 DAC full scale (the throttle voltages are real pin volts)
 
 #include "driver/twai.h"
+#include <Preferences.h>  // flash storage (NVS) for the learned values
 
 #ifdef DEBUG
   #include "debug.h"
@@ -28,15 +30,33 @@
 #endif
 
 // Cruise control definitions
-#define SPEED_HISTORY_SIZE 10
+#define SPEED_HISTORY_SIZE 4   // oldSpeed[0] = the speed 3 measurements ago (was 9)
+#define TREND_THRESHOLD 0.07f  // trend over 3 measurements vs the error (was 0.2 over 9: 0.2 * 3/9)
 #define VOLTAGEINTERVENE 0.008
 #define MINSPEED 30
 #define BUTTON_DEBOUNCE_MS 50
 #define HOLD_MS 1000          // button held this long = hold
 #define CLICK_GAP_MS 400      // clicks are reported after this pause
-#define HOLD_ACCEL_KMH 2      // while holding, target = current speed + this
+#define HOLD_ACCEL_KMH 4      // while holding, target = current speed + this
+#define HOLD_VOLTAGE_PER_KMH 0.01f  // after a hold: saved voltage + gained km/h * this
 #define MAXSPEED 150
 #define MAXVOLTAGE 3.29f  // upper limit of CurrentVoltage in cruise
+
+// Self-tuning of the cruise strength (two multipliers on VOLTAGEINTERVENE, kept in RAM only)
+// >>> Learned values: read them from the S5 screen (U = too slow, d = too fast) and fill
+// >>> them in here. Every start begins with these; the car keeps adjusting during the drive.
+#define K_SLOW_START 1.00f  // strength when too slow (uphill)
+#define K_FAST_START 1.00f  // strength when too fast (downhill)
+#define TRAIN_START_KMH 1.0f       // an episode starts when the speed is this far from the target
+#define TRAIN_END_KMH 0.5f         // ... and ends when it stays within this
+#define TRAIN_CALM_MS 1000         // ... for this long
+#define TRAIN_SLOW_MS 5000         // still off target after this long, without overshoot: react stronger
+#define TRAIN_OVERSHOOT_KMH 1.0f   // went this far past the target on the other side: react weaker
+#define TRAIN_UP 1.05f
+#define TRAIN_DOWN 0.95f
+#define K_MIN 0.5f
+#define K_MAX 10.0f
+#define TRAIN_BLOCK_MS 4000        // no learning for this long after enabling / a target change / shifting
 
 
 // Gear detection (used while the clutch is NOT pressed)
@@ -60,6 +80,10 @@ float CurrentVoltage;
 int CurrentGear = 0;  // 0 = unknown / clutch pressed
 int NoGearLoops = 0;
 
+float kSlow = K_SLOW_START;  // strength when the car is too slow (uphill)
+float kFast = K_FAST_START;  // strength when the car is too fast (downhill)
+bool clutchWasPressed = false;  // clutch was pressed during cruise (shifting)
+
 float oldSpeed[SPEED_HISTORY_SIZE] = {0};
 
 // Boot check: the LED stays on until RPM, speed, brake and clutch have all been seen.
@@ -76,6 +100,12 @@ void SetCruiseLed(bool on);
 void CruiseLedTask(void *);
 void CheckCruiseButton();
 bool CheckPedalsPressed();
+void ResetTraining(unsigned long blockMs);
+void TrainCruise();
+void LoadLearnedValues();
+void SaveLearnedValues();
+bool GetClutch();
+bool GetBrake();
 void Reset();
 
 void setup() {
@@ -98,6 +128,8 @@ void setup() {
   ObdSpeed = 0;
   CurrentRPM = 0;
   CurrentVoltage = 0;
+
+  LoadLearnedValues();
 
   OBDStart();
 
@@ -137,6 +169,11 @@ void loop() {
   else
     Reset();
 
+  // Cruise just got switched off (button, brake, neutral...): save the learned values
+  static bool wasCruiseEnabled = false;
+  if (wasCruiseEnabled && !CruiseEnabled) SaveLearnedValues();
+  wasCruiseEnabled = CruiseEnabled;
+
   DEBUG_LOOP();
 
   delay(32);
@@ -144,26 +181,48 @@ void loop() {
 
 void CruiseControl() {
 
-  if (CheckPedalsPressed()) {
+  // Brake cancels cruise immediately
+  if (GetBrake()) {
     CruiseEnabled = false;
     ManualThrottle = false;
     Reset();
     return;
   }
 
-  // Cruising while rpm and speed match no gear (e.g. 800 rpm at 50 km/h) means the
-  // car is in neutral and coasting: cruise control is not allowed then.
-  // Needs a few loops in a row so one bad reading doesn't cancel it.
-  NoGearLoops = (CurrentGear == 0) ? NoGearLoops + 1 : 0;
-  if (NoGearLoops >= NEUTRAL_LOOPS) {
-    CruiseEnabled = false;
-    ManualThrottle = false;
+  // Clutch: cruise stays on so you can shift. While the clutch is pressed the
+  // regulator is paused and the throttle goes to the minimum; CurrentVoltage is kept,
+  // so after releasing the clutch the throttle returns to it.
+  if (GetClutch()) {
+    clutchWasPressed = true;
     NoGearLoops = 0;
-    Reset();
+    ResetTraining(TRAIN_BLOCK_MS);  // a shift is not a hill
+    SetThrottle(MINIMALVOLTAGE);
     return;
   }
+  if (clutchWasPressed) {
+    clutchWasPressed = false;
+    NoGearLoops = 0;  // the neutral check starts counting from the moment of release
+    ResetTraining(TRAIN_BLOCK_MS);
+  }
+
+  // No gear detected (e.g. after shifting, or 800 rpm at 50 km/h = neutral): no throttle.
+  // The regulator and the throttle only resume once a gear is recognized. If that doesn't
+  // happen within a few loops in a row, the car is in neutral and cruise control is switched off.
+  if (CurrentGear == 0) {
+    SetThrottle(MINIMALVOLTAGE);  // CurrentVoltage is kept for when the gear is back
+    NoGearLoops++;
+    if (NoGearLoops >= NEUTRAL_LOOPS) {
+      CruiseEnabled = false;
+      ManualThrottle = false;
+      NoGearLoops = 0;
+      Reset();
+    }
+    return;
+  }
+  NoGearLoops = 0;
 
   CalculateNewVoltage();
+  TrainCruise();
   SetThrottle(CurrentVoltage);
 }
 
@@ -269,12 +328,14 @@ bool EnableCruise(float desired) {
   //   start = throttle_in_voltage * 2 + 0.6   (kept between MINIMALVOLTAGE and MAXVOLTAGE)
   float throttleIn = ReadThrottleInVolts();
   float startVoltage = throttleIn * 2.0f;
-  startVoltage = startVoltage + 0.6f;
+  startVoltage = startVoltage + 0.7f;
   if (startVoltage < MINIMALVOLTAGE) startVoltage = MINIMALVOLTAGE;
   if (startVoltage > MAXVOLTAGE) startVoltage = MAXVOLTAGE;
   CurrentVoltage = startVoltage;
   ManualThrottle = false;
   NoGearLoops = 0;
+  clutchWasPressed = false;
+  ResetTraining(TRAIN_BLOCK_MS);
   CruiseEnabled = true;
   CruiseUsed = true;
   return true;
@@ -308,6 +369,7 @@ void CheckCruiseButton() {
   static int clicks = 0;
   static bool holdFired = false;   // this press has become a hold
   static bool holdAccel = false;   // the hold is accelerating the cruise control
+  static float holdSavedVoltage = 0, holdSavedSpeed = 0;  // CurrentVoltage and speed when the hold began
 
   unsigned long now = millis();
   bool pressed = GetCruiseButton();
@@ -321,8 +383,15 @@ void CheckCruiseButton() {
       holdFired = false;
       holdAccel = false;
     } else if (holdFired) {
-      // Release after a hold: keep the current speed
-      if (holdAccel && CruiseEnabled) DesiredSpeed = ClampDesired(CurrentSpeed);
+      // Release after a hold: keep the current speed, and set the throttle to the voltage
+      // from before the hold plus 0.01 V per km/h gained (e.g. 2.00 V at 80 -> 87 km/h = 2.07 V)
+      if (holdAccel && CruiseEnabled) {
+        DesiredSpeed = ClampDesired(CurrentSpeed);
+        float v = holdSavedVoltage + (CurrentSpeed - holdSavedSpeed) * HOLD_VOLTAGE_PER_KMH;
+        if (v < MINIMALVOLTAGE) v = MINIMALVOLTAGE;
+        if (v > MAXVOLTAGE) v = MAXVOLTAGE;
+        CurrentVoltage = v;
+      }
       holdFired = false;
       holdAccel = false;
     } else {
@@ -335,7 +404,11 @@ void CheckCruiseButton() {
   if (wasPressed && !holdFired && now - pressStart >= HOLD_MS) {
     holdFired = true;
     clicks = 0;
-    if (CruiseEnabled) holdAccel = true;
+    if (CruiseEnabled) {
+      holdAccel = true;
+      holdSavedVoltage = CurrentVoltage;  // saved when the hold begins
+      holdSavedSpeed = CurrentSpeed;
+    }
     else EnableCruise(CurrentSpeed);  // the rest of this hold does nothing
   }
 
@@ -469,29 +542,145 @@ void pushSpeed(float newSpeed) {
   CurrentSpeed = newSpeed;
 }
 
+// volts = the real voltage on the DAC pin: 0..3.3 V -> 0..255 (the ESP32 DAC full scale is 3.3 V)
 void SetThrottle(float volts) {
-  volts = constrain(volts, 0.0, 5.0);
-  dacWrite(THROTTLE_OUT, (int)(volts / 5.0 * 255 + 0.5)); 
+  volts = constrain(volts, 0.0f, DAC_MAX_VOLTS);
+  dacWrite(THROTTLE_OUT, (int)(volts / DAC_MAX_VOLTS * 255.0f + 0.5f));
+}
+
+// ---- Self-tuning ------------------------------------------------------------------------
+// An "episode" starts when the speed is more than 1 km/h from the target (a hill) and ends
+// when it is back within 0.5 km/h for 1 s.
+//  - off target for 5 s without having overshot: the reaction was too weak -> k x 1.05
+//  - past the target on the other side by more than 1 km/h: too strong     -> k x 0.95
+// The multiplier of the direction that was needed is changed (kSlow uphill, kFast downhill).
+// Episodes where the voltage hit its minimum/maximum are never learned from (the car
+// can't do more), nor episodes right after enabling, a new target or shifting.
+bool trEpisode = false, trNoLearn = false;
+int trDir = 0;  // +1: too slow, -1: too fast
+float trPeakOpp = 0, trLastDesired = -1;
+unsigned long trLastLearn = 0, trCalmStart = 0, trBlockedUntil = 0;
+
+void ResetTraining(unsigned long blockMs) {
+  trEpisode = false;
+  trCalmStart = 0;
+  trBlockedUntil = millis() + blockMs;
+  trLastDesired = DesiredSpeed;
+}
+
+void AdjustGain(int dir, float factor) {
+  float *k = (dir > 0) ? &kSlow : &kFast;
+  float v = *k * factor;
+  if (v < K_MIN) v = K_MIN;
+  if (v > K_MAX) v = K_MAX;
+  *k = v;
+}
+
+// Values as they are in flash, to skip writes when nothing changed
+float savedKSlow = K_SLOW_START, savedKFast = K_FAST_START;
+
+void LoadLearnedValues() {
+  Preferences prefs;
+  prefs.begin("cruise", false);
+#ifdef CLEAR_SAVED_K
+  prefs.clear();
+#endif
+  float slow = prefs.getFloat("kSlow", K_SLOW_START);
+  float fast = prefs.getFloat("kFast", K_FAST_START);
+  prefs.end();
+
+  kSlow = constrain(slow, K_MIN, K_MAX);
+  kFast = constrain(fast, K_MIN, K_MAX);
+  savedKSlow = kSlow;
+  savedKFast = kFast;
+}
+
+// Called when cruise is switched off. Only writes when a value really changed.
+void SaveLearnedValues() {
+  if (fabsf(kSlow - savedKSlow) < 0.005f && fabsf(kFast - savedKFast) < 0.005f) return;
+
+  Preferences prefs;
+  prefs.begin("cruise", false);
+  prefs.putFloat("kSlow", kSlow);
+  prefs.putFloat("kFast", kFast);
+  prefs.end();
+
+  savedKSlow = kSlow;
+  savedKFast = kFast;
+}
+
+void TrainCruise() {
+  unsigned long now = millis();
+
+  // New target (button, hold): not a hill
+  if (DesiredSpeed != trLastDesired) {
+    ResetTraining(TRAIN_BLOCK_MS);
+    return;
+  }
+
+  float err = DesiredSpeed - CurrentSpeed;  // > 0: too slow
+
+  if (!trEpisode) {
+    if (fabsf(err) > TRAIN_START_KMH) {
+      trEpisode = true;
+      trDir = (err > 0) ? 1 : -1;
+      trPeakOpp = 0;
+      trCalmStart = 0;
+      trLastLearn = now;
+      trNoLearn = now < trBlockedUntil;
+    }
+    return;
+  }
+
+  // The voltage is at its limit: the car can't do more, so learning from this is pointless
+  if (CurrentVoltage <= MINIMALVOLTAGE + 0.001f || CurrentVoltage >= MAXVOLTAGE - 0.001f) trNoLearn = true;
+
+  float same = err * trDir;
+  if (same < 0 && -same > trPeakOpp) trPeakOpp = -same;
+
+  // Went past the target: the reaction was too strong
+  if (trPeakOpp > TRAIN_OVERSHOOT_KMH) {
+    if (!trNoLearn) AdjustGain(trDir, TRAIN_DOWN);
+    trEpisode = false;
+    return;
+  }
+
+  // Back on target for long enough: episode over
+  if (fabsf(err) < TRAIN_END_KMH) {
+    if (trCalmStart == 0) trCalmStart = now;
+    else if (now - trCalmStart >= TRAIN_CALM_MS) trEpisode = false;
+    return;
+  }
+  trCalmStart = 0;
+
+  // Still off target: the reaction is too weak
+  if (!trNoLearn && now - trLastLearn >= TRAIN_SLOW_MS) {
+    AdjustGain(trDir, TRAIN_UP);
+    trLastLearn = now;
+  }
 }
 
 void CalculateNewVoltage() {
   float desiredDifference = DesiredSpeed - CurrentSpeed;
   float deltaSpeed = oldSpeed[0] - CurrentSpeed;
 
+  // desiredDifference < 0: the car is too fast (kFast), > 0: too slow (kSlow)
+  float step = VOLTAGEINTERVENE * ((desiredDifference < 0) ? kFast : kSlow);
+
   bool tooSlow = desiredDifference < 0;
   bool tooFast = desiredDifference > 0;
 
   if (tooSlow) {
-    if (deltaSpeed <= -desiredDifference * 0.2) {
-      CurrentVoltage += desiredDifference * VOLTAGEINTERVENE;
+    if (deltaSpeed <= -desiredDifference * TREND_THRESHOLD) {
+      CurrentVoltage += desiredDifference * step;
     } else {
-      CurrentVoltage -= desiredDifference * VOLTAGEINTERVENE;
+      CurrentVoltage -= desiredDifference * step;
     }
   } else if (tooFast) {
-    if (deltaSpeed >= -desiredDifference * 0.2) {
-      CurrentVoltage += desiredDifference * VOLTAGEINTERVENE;
+    if (deltaSpeed >= -desiredDifference * TREND_THRESHOLD) {
+      CurrentVoltage += desiredDifference * step;
     } else {
-      CurrentVoltage -= desiredDifference * VOLTAGEINTERVENE;
+      CurrentVoltage -= desiredDifference * step;
     }
   }
 

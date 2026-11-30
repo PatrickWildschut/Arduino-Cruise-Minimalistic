@@ -6,6 +6,8 @@ extern float CurrentSpeed;   // speed used by the cruise control (float, from rp
 extern float ObdSpeed;       // raw integer speed as reported by OBD
 extern float CurrentVoltage;
 extern float CurrentRPM;
+extern float kSlow;          // learned cruise strength, too slow
+extern float kFast;          // learned cruise strength, too fast
 extern int CurrentGear;      // 0 = unknown / neutral / clutch pressed
 extern bool CruiseEnabled;
 extern bool ManualThrottle;
@@ -23,7 +25,7 @@ TM1638plus debug(STB_PIN, CLK_PIN, DIO_PIN, false);  // false = slow (safe) bit-
 //   S2  page: rpm
 //   S3  page: gear + measured ratio (rpm per km/h)
 //   S4  page: raw OBD speed (integer)
-//   S5  page: desired speed + cruise state
+//   S5  page: learned cruise strength: U = too slow (uphill), d = too fast (downhill), 1.00 = start value
 //   S6  page: throttle voltage (expected DAC pin volts left, ADC volts right), and hand the throttle back to the car logic (manual off)
 //   S7  throttle voltage down (hold), enables manual throttle
 //   S8  throttle voltage up (hold), enables manual throttle
@@ -37,15 +39,15 @@ TM1638plus debug(STB_PIN, CLK_PIN, DIO_PIN, false);  // false = slow (safe) bit-
 #define VOLTAGE_STEP 0.005f
 #define DEBUG_MIN_VOLTAGE ((float)MINIMALVOLTAGE)  // same lowest voltage as the sketch
 
-enum DebugPage { PAGE_SPEED, PAGE_RPM, PAGE_GEAR, PAGE_OBD, PAGE_DESIRED, PAGE_VOLTAGE };
+enum DebugPage { PAGE_SPEED, PAGE_RPM, PAGE_GEAR, PAGE_OBD, PAGE_LEARN, PAGE_VOLTAGE };
 DebugPage debugPage = PAGE_SPEED;
 
 float ReadThrottleInVolts();  // defined in the sketch
 
-// Voltage the DAC pin should output for the current command (SetThrottle maps 0..5 V to 0..255, 255 = 3.3 V)
+// Voltage the DAC pin should output for the current command (SetThrottle maps 0..3.3 V to 0..255)
 float ExpectedDACPinVolts() {
-  int dac = (int)(constrain(CurrentVoltage, 0.0f, 5.0f) / 5.0f * 255 + 0.5);
-  return dac / 255.0f * 3.3f;
+  int dac = (int)(constrain(CurrentVoltage, 0.0f, DAC_MAX_VOLTS) / DAC_MAX_VOLTS * 255.0f + 0.5f);
+  return dac / 255.0f * DAC_MAX_VOLTS;
 }
 
 void DEBUG_START() {
@@ -66,7 +68,7 @@ void DEBUG_LOOP() {
   if (buttons & (1 << 1)) debugPage = PAGE_RPM;
   if (buttons & (1 << 2)) debugPage = PAGE_GEAR;
   if (buttons & (1 << 3)) debugPage = PAGE_OBD;
-  if (buttons & (1 << 4)) debugPage = PAGE_DESIRED;
+  if (buttons & (1 << 4)) debugPage = PAGE_LEARN;
 
   // S6: back to automatic throttle
   if (buttons & (1 << 5)) {
@@ -81,7 +83,7 @@ void DEBUG_LOOP() {
     debugPage = PAGE_VOLTAGE;
   }
   if (buttons & (1 << 7)) {
-    CurrentVoltage = min(CurrentVoltage + VOLTAGE_STEP, 5.0f);
+    CurrentVoltage = min(CurrentVoltage + VOLTAGE_STEP, DAC_MAX_VOLTS);
     ManualThrottle = true;
     debugPage = PAGE_VOLTAGE;
   }
@@ -127,10 +129,13 @@ void DEBUG_LOOP() {
       snprintf(buf, sizeof(buf), "obd %4d", (int)ObdSpeed);
       break;
 
-    case PAGE_DESIRED:
-      snprintf(buf, sizeof(buf), "d%-3dC%c %c", (int)(DesiredSpeed + 0.5f),
-               CruiseEnabled ? '1' : '0', GetClutch() || GetBrake() ? 'P' : '-');
+    case PAGE_LEARN: {
+      char up[16], down[16];
+      dtostrf(kSlow, 4, 2, up);
+      dtostrf(kFast, 4, 2, down);
+      snprintf(buf, sizeof(buf), "U%sd%s", up, down);
       break;
+    }
 
     case PAGE_VOLTAGE: {
       // Left: voltage the DAC pin should output, right: what the ADC reads (DAC -> ADC loopback).
