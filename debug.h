@@ -50,7 +50,15 @@ float ExpectedDACPinVolts() {
   return dac / 255.0f * DAC_MAX_VOLTS;
 }
 
+// Prints the learned values to the serial monitor (115200 baud)
+void PrintLearnedValues(const char *why) {
+  Serial.printf("[%s] learned: kSlow (too slow / uphill) = %.2f, kFast (too fast / downhill) = %.2f\n", why, kSlow, kFast);
+}
+
 void DEBUG_START() {
+  Serial.begin(115200);
+  PrintLearnedValues("start");  // the values loaded from flash
+
   debug.displayBegin();
   debug.brightness(5);
 
@@ -61,6 +69,13 @@ void DEBUG_START() {
 }
 
 void DEBUG_LOOP() {
+  // Print the learned values every second
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint >= 1000) {
+    lastPrint = millis();
+    PrintLearnedValues("learned");
+  }
+
   uint8_t buttons = debug.readButtons();
 
   // Page selection

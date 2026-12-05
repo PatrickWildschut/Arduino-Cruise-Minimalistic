@@ -37,9 +37,16 @@
 #define BUTTON_DEBOUNCE_MS 50
 #define HOLD_MS 1000          // button held this long = hold
 #define CLICK_GAP_MS 400      // clicks are reported after this pause
-#define HOLD_ACCEL_KMH 4      // while holding, target = current speed + this
-#define HOLD_VOLTAGE_PER_KMH 0.01f  // after a hold: saved voltage + gained km/h * this
+#define HOLD_BOOST_VOLTS 0.5f  // while holding, throttle = voltage from before the hold + this
 #define MAXSPEED 150
+#define OVERRIDE_HYSTERESIS 0.05f  // driver override: pause above CurrentVoltage + this, resume below CurrentVoltage
+#define OVERRIDE_MIN_PEDAL_VOLTS 1.6f  // below this pedal equivalent (throttleIn * 2 + 0.7) cruise is never paused
+#define OVERRIDE_SLOW_KMH 1.0f  // an override ends when the car is this far below the target (the driver isn't speeding it up)
+#define COAST_END_KMH 0.5f   // after an override the voltage stays frozen until the speed is this close above the target
+#define COAST_DROP_BASE 0.2f      // ... at this much below the voltage from before the override, so it slows down faster,
+#define COAST_DROP_PER_KMH 0.1f   // ... plus this much per km/h the car is above the target (100 -> 110 km/h: 0.2 + 10 * 0.1 = 1.2 V)
+#define COAST_MAX_MS 10000   // ... or at most this long (e.g. uphill, where it never slows down)
+#define TARGET_REACHED_KMH 0.5f  // the desired speed counts as reached when the speed is this close to it
 #define MAXVOLTAGE 3.29f  // upper limit of CurrentVoltage in cruise
 
 // Self-tuning of the cruise strength (two multipliers on VOLTAGEINTERVENE, kept in RAM only)
@@ -70,6 +77,12 @@ const int GEAR_COUNT = sizeof(GEAR_RATIOS) / sizeof(GEAR_RATIOS[0]);
 
 // Variables
 bool CruiseEnabled;
+bool DriverOverride = false;  // the driver presses the pedal harder than the cruise voltage: regulator paused
+bool TargetReached = false;   // the desired speed has been reached: only then the learned values (kSlow/kFast) are applied
+bool Coast = false;           // after an override: voltage frozen while the car slows down to the target
+unsigned long coastEnd = 0;
+float coastVoltage = 0;       // the voltage from before the override (what the target needs)
+bool HoldBoost = false;       // the button hold is accelerating: the regulator is paused
 bool ManualThrottle = false;  // set by the debug buttons: hold CurrentVoltage instead of resetting it
 
 float DesiredSpeed;
@@ -202,6 +215,7 @@ void CruiseControl() {
   if (clutchWasPressed) {
     clutchWasPressed = false;
     NoGearLoops = 0;  // the neutral check starts counting from the moment of release
+    TargetReached = false;  // learned values only apply again once the desired speed is reached
     ResetTraining(TRAIN_BLOCK_MS);
   }
 
@@ -221,8 +235,48 @@ void CruiseControl() {
   }
   NoGearLoops = 0;
 
-  CalculateNewVoltage();
-  TrainCruise();
+  // The driver pushes harder than the cruise voltage: pause the regulator (CurrentVoltage is
+  // frozen, the LED stays on) so it doesn't wind the voltage down while the car is sped up.
+  // Pedal equivalent voltage = throttleIn * 2 + 0.7 (as at enabling).
+  float pedalVolts = ReadThrottleInVolts() * 2.0f + 0.7f;
+  bool wasOverride = DriverOverride;
+  if (!DriverOverride && pedalVolts >= OVERRIDE_MIN_PEDAL_VOLTS && pedalVolts > CurrentVoltage + OVERRIDE_HYSTERESIS &&
+           CurrentSpeed >= DesiredSpeed - OVERRIDE_SLOW_KMH) DriverOverride = true;
+  else if (DriverOverride && (pedalVolts < OVERRIDE_MIN_PEDAL_VOLTS || pedalVolts <= CurrentVoltage ||
+                              CurrentSpeed < DesiredSpeed - OVERRIDE_SLOW_KMH)) DriverOverride = false;
+
+  // Override just ended while faster than the target: keep the voltage (what the target needs) so the car
+  // slows down by itself. The regulator would keep lowering the voltage on the way down and undershoot.
+  if (wasOverride && !DriverOverride && CurrentSpeed > DesiredSpeed + COAST_END_KMH) {
+    Coast = true;
+    coastEnd = millis() + COAST_MAX_MS;
+    coastVoltage = CurrentVoltage;
+    float drop = COAST_DROP_BASE + COAST_DROP_PER_KMH * (CurrentSpeed - DesiredSpeed);
+    CurrentVoltage = max(coastVoltage - drop, (float)MINIMALVOLTAGE);  // lower, held while coasting
+  }
+  if (Coast) {
+    if (millis() > coastEnd) Coast = false;  // the regulator takes over from the current voltage
+    else if (DriverOverride || CurrentSpeed <= DesiredSpeed + COAST_END_KMH) {
+      Coast = false;
+      CurrentVoltage = coastVoltage;  // back to the voltage from before the override
+    }
+  }
+
+  // The learned values only count once the desired speed has been reached (again after every new target)
+  static float lastTarget = -1;
+  if (DesiredSpeed != lastTarget) {
+    lastTarget = DesiredSpeed;
+    TargetReached = false;
+  }
+  if (!TargetReached && fabsf(DesiredSpeed - CurrentSpeed) <= TARGET_REACHED_KMH) TargetReached = true;
+
+  if (HoldBoost || DriverOverride || Coast) {
+    ResetTraining(TRAIN_BLOCK_MS);  // accelerating by hand is not a hill
+  } else {
+    CalculateNewVoltage();
+    if (TargetReached) TrainCruise();
+    else ResetTraining(TRAIN_BLOCK_MS);  // still on the way to the target: nothing to learn yet
+  }
   SetThrottle(CurrentVoltage);
 }
 
@@ -335,6 +389,9 @@ bool EnableCruise(float desired) {
   ManualThrottle = false;
   NoGearLoops = 0;
   clutchWasPressed = false;
+  DriverOverride = false;
+  Coast = false;
+  TargetReached = false;
   ResetTraining(TRAIN_BLOCK_MS);
   CruiseEnabled = true;
   CruiseUsed = true;
@@ -369,7 +426,7 @@ void CheckCruiseButton() {
   static int clicks = 0;
   static bool holdFired = false;   // this press has become a hold
   static bool holdAccel = false;   // the hold is accelerating the cruise control
-  static float holdSavedVoltage = 0, holdSavedSpeed = 0;  // CurrentVoltage and speed when the hold began
+  static float holdSavedVoltage = 0;  // CurrentVoltage when the hold began
 
   unsigned long now = millis();
   bool pressed = GetCruiseButton();
@@ -383,15 +440,13 @@ void CheckCruiseButton() {
       holdFired = false;
       holdAccel = false;
     } else if (holdFired) {
-      // Release after a hold: keep the current speed, and set the throttle to the voltage
-      // from before the hold plus 0.01 V per km/h gained (e.g. 2.00 V at 80 -> 87 km/h = 2.07 V)
+      // Release after a hold: keep the current speed, and set the throttle back to the
+      // voltage from before the hold (e.g. 2.0 V -> 2.5 V while held -> 2.0 V)
       if (holdAccel && CruiseEnabled) {
         DesiredSpeed = ClampDesired(CurrentSpeed);
-        float v = holdSavedVoltage + (CurrentSpeed - holdSavedSpeed) * HOLD_VOLTAGE_PER_KMH;
-        if (v < MINIMALVOLTAGE) v = MINIMALVOLTAGE;
-        if (v > MAXVOLTAGE) v = MAXVOLTAGE;
-        CurrentVoltage = v;
+        CurrentVoltage = holdSavedVoltage;
       }
+      HoldBoost = false;
       holdFired = false;
       holdAccel = false;
     } else {
@@ -406,14 +461,16 @@ void CheckCruiseButton() {
     clicks = 0;
     if (CruiseEnabled) {
       holdAccel = true;
-      holdSavedVoltage = CurrentVoltage;  // saved when the hold begins
-      holdSavedSpeed = CurrentSpeed;
+      // saved when the hold begins; during a coast that is the voltage from before the override, not the lowered one
+      holdSavedVoltage = Coast ? coastVoltage : CurrentVoltage;
+      Coast = false;
     }
     else EnableCruise(CurrentSpeed);  // the rest of this hold does nothing
   }
 
-  // Keep the target a bit above the current speed for as long as the button is held
-  if (holdAccel && CruiseEnabled) DesiredSpeed = ClampDesired(CurrentSpeed + HOLD_ACCEL_KMH);
+  // For as long as the button is held: saved voltage + 0.5 V, constant
+  HoldBoost = holdAccel && CruiseEnabled && wasPressed;
+  if (HoldBoost) CurrentVoltage = min(holdSavedVoltage + HOLD_BOOST_VOLTS, (float)MAXVOLTAGE);
 
   // Blink the LED for as long as the accelerating hold lasts
   ledHoldBlink = holdAccel && CruiseEnabled && wasPressed;
@@ -665,7 +722,9 @@ void CalculateNewVoltage() {
   float deltaSpeed = oldSpeed[0] - CurrentSpeed;
 
   // desiredDifference < 0: the car is too fast (kFast), > 0: too slow (kSlow)
-  float step = VOLTAGEINTERVENE * ((desiredDifference < 0) ? kFast : kSlow);
+  // (the learned values only count once the desired speed has been reached, until then 1.0)
+  float k = TargetReached ? ((desiredDifference < 0) ? kFast : kSlow) : 1.0f;
+  float step = VOLTAGEINTERVENE * k;
 
   bool tooSlow = desiredDifference < 0;
   bool tooFast = desiredDifference > 0;
